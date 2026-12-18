@@ -1,0 +1,14 @@
+# Swift / Xcode / Build Artifacts
+.build/
+.swiftpm/
+build/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+Package.resolved
+
+# macOS Finder / System
+.DS_Store
+._*
+*.swp
+*~
