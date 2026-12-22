@@ -114,6 +114,16 @@ struct CanvasWorkspaceView: View {
                             )
                         )
                         .frame(width: clampedDiameter, height: clampedDiameter)
+                } else if tool.category == .marker && controller.activeMarkerStyle.isChisel {
+                    let nibH = max(clampedDiameter * CGFloat(controller.activeMarkerStyle.nibAspectRatio), 4.0)
+                    RoundedRectangle(cornerRadius: min(nibH * 0.3, 4.0), style: .continuous)
+                        .fill(Color(nsColor: controller.activeColor.nsColor).opacity(controller.currentToolOpacity))
+                        .frame(width: clampedDiameter, height: nibH)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: min(nibH * 0.3, 4.0), style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.32), lineWidth: 0.9)
+                        )
+                        .rotationEffect(.degrees(controller.markerNibAngleDeg))
                 } else {
                     Circle()
                         .fill(Color(nsColor: controller.activeColor.nsColor).opacity(controller.currentToolOpacity))
@@ -235,6 +245,23 @@ struct CanvasWorkspaceView: View {
                 .help("IiyamaTouch Bridge offline — native trackpad & mouse gestures active")
             }
 
+            // 1-Tap Stylus-Only Palm Lock toggle (fingers still pan/zoom/rotate, never drop stray ink!)
+            Button {
+                controller.preferences.stylusOnlyDrawing.toggle()
+                controller.showToast(controller.preferences.stylusOnlyDrawing
+                    ? "Stylus-Only Drawing ON (Palm Immune)"
+                    : "Stylus & Finger Drawing Enabled")
+            } label: {
+                Image(systemName: controller.preferences.stylusOnlyDrawing ? "hand.raised.slash.fill" : "hand.raised.slash")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(controller.preferences.stylusOnlyDrawing ? Color.green : Color.secondary)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .help(controller.preferences.stylusOnlyDrawing
+                ? "Stylus-Only Drawing ON — only Metapen/stylus draws ink (click to allow finger drawing)"
+                : "Enable Stylus-Only Drawing (blocks all accidental finger/palm marks while keeping pan/zoom)")
+
             // Interactive Zoom & Rotation Readout Pill
             Button {
                 if abs(controller.activeNote.camera.rotationDeg) > 0.5 {
@@ -276,6 +303,17 @@ struct CanvasWorkspaceView: View {
             .popover(isPresented: $showPaperPopover, arrowEdge: .bottom) {
                 QuickPaperPopover(controller: controller)
             }
+
+            // Capture & Annotate Screen Region
+            Button {
+                controller.onRequestStartCapture?()
+            } label: {
+                Image(systemName: "camera.viewfinder")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .help("Capture & Annotate Screenshot (\(controller.preferences.captureHotkey.displayString))")
 
             // Export & Clipboard Menu
             Menu {

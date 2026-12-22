@@ -3,6 +3,7 @@ import SwiftUI
 struct MenuBarPopoverView: View {
     @ObservedObject var controller: SketchDocumentController
     let toggleCanvas: () -> Void
+    let startCapture: () -> Void
     let openNewNote: () -> Void
     let openPreferences: () -> Void
     let quitApp: () -> Void
@@ -59,6 +60,26 @@ struct MenuBarPopoverView: View {
                 .controlSize(.regular)
                 .help("New Blank Note")
             }
+
+            Button(action: startCapture) {
+                HStack(spacing: 7) {
+                    Image(systemName: "camera.viewfinder")
+                        .font(.system(size: 13, weight: .medium))
+                    Text("Capture & Annotate")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Spacer()
+                    Text(controller.preferences.captureHotkey.displayString)
+                        .font(.system(size: 10.5, weight: .semibold).monospaced())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .glassButton()
+            .controlSize(.regular)
+            .help("Select a screen region, annotate it, and copy straight to clipboard")
 
             Divider().opacity(0.3)
 

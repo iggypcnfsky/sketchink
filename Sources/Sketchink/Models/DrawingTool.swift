@@ -70,6 +70,44 @@ enum ShapeKind: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum MarkerStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    /// Classic architectural / Copic alcohol chisel marker (layered translucent chisel strokes).
+    case chisel = "chisel"
+    /// High-contrast flat calligraphy / broad-edge chisel nib with crisp razor thin-thick transitions.
+    case broadFlat = "broadFlat"
+    /// Smooth classic translucent round-tip highlighter.
+    case round = "round"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .chisel: return "Chisel"
+        case .broadFlat: return "Flat"
+        case .round: return "Round"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .chisel: return "Copic Chisel Marker — layered rectangular nib that rotates with angle or Metapen tilt"
+        case .broadFlat: return "Broad Flat Calligraphy Chisel — crisp razor thin/thick ribbon nib"
+        case .round: return "Round Highlighter — smooth translucent round-tip marker"
+        }
+    }
+
+    var isChisel: Bool { self != .round }
+
+    /// Chisel thickness relative to nib width.
+    var nibAspectRatio: Double {
+        switch self {
+        case .chisel: return 0.26
+        case .broadFlat: return 0.14
+        case .round: return 1.0
+        }
+    }
+}
+
 /// Protocol describing any tool that can be plugged into Sketchink's side dock and canvas engine.
 protocol DrawingToolDescriptor: Sendable {
     var id: String { get }

@@ -106,6 +106,28 @@ enum DockSide: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum CanvasCursorStyle: String, Codable, CaseIterable, Identifiable, Sendable {
+    case none = "none"
+    case dot = "dot"
+    case smallPlus = "smallPlus"
+    case largePlus = "largePlus"
+    case crossX = "crossX"
+    case systemArrow = "systemArrow"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none: return "None (Hidden)"
+        case .dot: return "Tiny Dot"
+        case .smallPlus: return "Plus (+)"
+        case .largePlus: return "Large Plus"
+        case .crossX: return "Cross (×)"
+        case .systemArrow: return "System Cursor"
+        }
+    }
+}
+
 enum TargetDisplayMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case iiyamaPreferred = "iiyamaPreferred"
     case activeScreen = "activeScreen"
@@ -139,6 +161,18 @@ struct HotkeyShortcut: Codable, Equatable, Hashable, Sendable {
         keyCode: UInt32(kVK_Space),
         carbonModifiers: UInt32(optionKey),
         keyLabel: "Space"
+    )
+
+    static let defaultCaptureShiftCmdS = HotkeyShortcut(
+        keyCode: UInt32(kVK_ANSI_S),
+        carbonModifiers: UInt32(cmdKey | shiftKey),
+        keyLabel: "S"
+    )
+
+    static let optionShiftS = HotkeyShortcut(
+        keyCode: UInt32(kVK_ANSI_S),
+        carbonModifiers: UInt32(optionKey | shiftKey),
+        keyLabel: "S"
     )
 
     var displayString: String {
@@ -194,13 +228,22 @@ struct SketchPreferences: Codable, Equatable, Sendable {
     var showInDock: Bool = false
     var hideOnEscape: Bool = false       // Esc clears selection first; optionally hides window when idle
 
-    // Global Hotkey
+    // Global Hotkeys
     var globalHotkey: HotkeyShortcut = .defaultOptionS
+    var captureHotkey: HotkeyShortcut = .defaultCaptureShiftCmdS
 
-    // Drawing feel & persistent per-tool slider values
-    var strokeSmoothing: Double = 0.45   // 0.0 (raw) ... 0.85 (silky)
-    var pressureSensitivity: Double = 0.72
-    var allowCanvasRotation: Bool = true // Procreate-style whole-canvas rotation when nothing selected
+    // Drawing feel, Metapen / MPP 2.0 stylus & palm guard
+    var strokeSmoothing: Double = 0.45      // 0.0 (raw) ... 0.85 (silky)
+    var pressureEnabled: Bool = true
+    var pressureSensitivity: Double = 0.85  // Dynamic range strength (0.0 ... 1.0)
+    var pressureGamma: Double = 0.72        // Curve (<1 softer for MPP 2.0 / Metapen M2, >1 firmer)
+    var tiltEnabled: Bool = true
+    var tiltSensitivity: Double = 0.85      // Tilt shading & chisel width strength (0.0 ... 1.0)
+    var stylusOnlyDrawing: Bool = false     // When ON, fingers/palm never draw ink — only stylus draws
+    var palmGuardDelayMs: Double = 850.0    // Post-stylus palm guard window inside Sketchink
+    var canvasCursorStyle: CanvasCursorStyle = .dot
+    var hideCursorWhileDrawing: Bool = true
+    var allowCanvasRotation: Bool = true    // Procreate-style whole-canvas rotation when nothing selected
     var toolWidths: [String: Double] = [
         ToolRegistry.penID: ToolRegistry.fineliner.defaultWidth,
         ToolRegistry.pencilID: ToolRegistry.pencil.defaultWidth,
@@ -216,6 +259,9 @@ struct SketchPreferences: Codable, Equatable, Sendable {
     ]
     var eraserMode: EraserMode = .precise
     var shapeKind: ShapeKind = .line
+    var markerStyle: MarkerStyle = .chisel
+    var markerNibAngleDeg: Double = 35.0      // 0...180° screen-space chisel orientation
+    var markerTiltAutoRotate: Bool = true     // Live 360° chisel rotation driven by Metapen M2 tilt azimuth
 
     // Storage
     var notesFolderPath: String = Self.defaultNotesFolder.path
@@ -236,8 +282,17 @@ struct SketchPreferences: Codable, Equatable, Sendable {
         showInDock = try c.decodeIfPresent(Bool.self, forKey: .showInDock) ?? false
         hideOnEscape = try c.decodeIfPresent(Bool.self, forKey: .hideOnEscape) ?? false
         globalHotkey = try c.decodeIfPresent(HotkeyShortcut.self, forKey: .globalHotkey) ?? .defaultOptionS
+        captureHotkey = try c.decodeIfPresent(HotkeyShortcut.self, forKey: .captureHotkey) ?? .defaultCaptureShiftCmdS
         strokeSmoothing = try c.decodeIfPresent(Double.self, forKey: .strokeSmoothing) ?? 0.45
-        pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.72
+        pressureEnabled = try c.decodeIfPresent(Bool.self, forKey: .pressureEnabled) ?? true
+        pressureSensitivity = try c.decodeIfPresent(Double.self, forKey: .pressureSensitivity) ?? 0.85
+        pressureGamma = try c.decodeIfPresent(Double.self, forKey: .pressureGamma) ?? 0.72
+        tiltEnabled = try c.decodeIfPresent(Bool.self, forKey: .tiltEnabled) ?? true
+        tiltSensitivity = try c.decodeIfPresent(Double.self, forKey: .tiltSensitivity) ?? 0.85
+        stylusOnlyDrawing = try c.decodeIfPresent(Bool.self, forKey: .stylusOnlyDrawing) ?? false
+        palmGuardDelayMs = try c.decodeIfPresent(Double.self, forKey: .palmGuardDelayMs) ?? 850.0
+        canvasCursorStyle = try c.decodeIfPresent(CanvasCursorStyle.self, forKey: .canvasCursorStyle) ?? .dot
+        hideCursorWhileDrawing = try c.decodeIfPresent(Bool.self, forKey: .hideCursorWhileDrawing) ?? true
         allowCanvasRotation = try c.decodeIfPresent(Bool.self, forKey: .allowCanvasRotation) ?? true
         toolWidths = try c.decodeIfPresent([String: Double].self, forKey: .toolWidths) ?? [
             ToolRegistry.penID: ToolRegistry.fineliner.defaultWidth,
@@ -254,6 +309,9 @@ struct SketchPreferences: Codable, Equatable, Sendable {
         ]
         eraserMode = try c.decodeIfPresent(EraserMode.self, forKey: .eraserMode) ?? .precise
         shapeKind = try c.decodeIfPresent(ShapeKind.self, forKey: .shapeKind) ?? .line
+        markerStyle = try c.decodeIfPresent(MarkerStyle.self, forKey: .markerStyle) ?? .chisel
+        markerNibAngleDeg = try c.decodeIfPresent(Double.self, forKey: .markerNibAngleDeg) ?? 35.0
+        markerTiltAutoRotate = try c.decodeIfPresent(Bool.self, forKey: .markerTiltAutoRotate) ?? true
         notesFolderPath = try c.decodeIfPresent(String.self, forKey: .notesFolderPath) ?? Self.defaultNotesFolder.path
     }
 

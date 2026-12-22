@@ -172,8 +172,31 @@ struct StrokePoint: Codable, Equatable, Sendable {
     var tiltY: Double
     /// Seconds relative to stroke start.
     var t: Double
+    /// Optional per-point world-space chisel nib orientation in degrees (used by Chisel & Broad Flat markers).
+    var nibAngleDeg: Double? = nil
 
     var cgPoint: CGPoint { CGPoint(x: x, y: y) }
+
+    init(x: Double, y: Double, pressure: Double, tiltX: Double, tiltY: Double, t: Double, nibAngleDeg: Double? = nil) {
+        self.x = x
+        self.y = y
+        self.pressure = pressure
+        self.tiltX = tiltX
+        self.tiltY = tiltY
+        self.t = t
+        self.nibAngleDeg = nibAngleDeg
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        x = try c.decode(Double.self, forKey: .x)
+        y = try c.decode(Double.self, forKey: .y)
+        pressure = try c.decode(Double.self, forKey: .pressure)
+        tiltX = try c.decode(Double.self, forKey: .tiltX)
+        tiltY = try c.decode(Double.self, forKey: .tiltY)
+        t = try c.decode(Double.self, forKey: .t)
+        nibAngleDeg = try c.decodeIfPresent(Double.self, forKey: .nibAngleDeg)
+    }
 }
 
 struct StrokeItem: Codable, Identifiable, Equatable, Sendable {
@@ -184,7 +207,46 @@ struct StrokeItem: Codable, Identifiable, Equatable, Sendable {
     var opacity: Double
     /// Logical orientation tracked across transforms so 0° magnetic reset works accurately on rotated sketches.
     var rotationDeg: Double = 0.0
+    /// Optional marker nib variant (backwards-compatible with older .sketchink files).
+    var markerStyle: MarkerStyle? = nil
+    /// Optional base chisel nib angle in world degrees.
+    var nibAngleDeg: Double? = nil
     var points: [StrokePoint]
+
+    init(
+        id: UUID = UUID(),
+        toolID: String,
+        color: RGBAColor,
+        baseWidth: Double,
+        opacity: Double,
+        rotationDeg: Double = 0.0,
+        markerStyle: MarkerStyle? = nil,
+        nibAngleDeg: Double? = nil,
+        points: [StrokePoint]
+    ) {
+        self.id = id
+        self.toolID = toolID
+        self.color = color
+        self.baseWidth = baseWidth
+        self.opacity = opacity
+        self.rotationDeg = rotationDeg
+        self.markerStyle = markerStyle
+        self.nibAngleDeg = nibAngleDeg
+        self.points = points
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        toolID = try c.decode(String.self, forKey: .toolID)
+        color = try c.decode(RGBAColor.self, forKey: .color)
+        baseWidth = try c.decode(Double.self, forKey: .baseWidth)
+        opacity = try c.decode(Double.self, forKey: .opacity)
+        rotationDeg = try c.decodeIfPresent(Double.self, forKey: .rotationDeg) ?? 0.0
+        markerStyle = try c.decodeIfPresent(MarkerStyle.self, forKey: .markerStyle)
+        nibAngleDeg = try c.decodeIfPresent(Double.self, forKey: .nibAngleDeg)
+        points = try c.decode([StrokePoint].self, forKey: .points)
+    }
 
     func boundingBox() -> CGRect {
         guard let first = points.first else { return .zero }
@@ -198,7 +260,7 @@ struct StrokeItem: Codable, Identifiable, Equatable, Sendable {
             if p.y < minY { minY = p.y }
             if p.y > maxY { maxY = p.y }
         }
-        let pad = max(baseWidth * 0.65, 2.0)
+        let pad = max(baseWidth * 0.75, 2.5)
         return CGRect(x: minX - pad, y: minY - pad, width: (maxX - minX) + pad * 2, height: (maxY - minY) + pad * 2)
     }
 
@@ -214,12 +276,16 @@ struct StrokeItem: Codable, Identifiable, Equatable, Sendable {
         var copy = self
         copy.baseWidth = max(0.5, min(baseWidth * scale, 220.0))
         copy.rotationDeg = CanvasCamera.normalizeAngle180(rotationDeg + deltaAngleDeg)
+        if let baseNib = nibAngleDeg {
+            copy.nibAngleDeg = CanvasCamera.normalizeAngle180(baseNib + deltaAngleDeg)
+        }
         copy.points = points.map { pt in
             let dx = (pt.x - px) * scale
             let dy = (pt.y - py) * scale
             let nx = px + (dx * c - dy * s) + tx
             let ny = py + (dx * s + dy * c) + ty
-            return StrokePoint(x: nx, y: ny, pressure: pt.pressure, tiltX: pt.tiltX, tiltY: pt.tiltY, t: pt.t)
+            let nextNib = pt.nibAngleDeg.map { CanvasCamera.normalizeAngle180($0 + deltaAngleDeg) }
+            return StrokePoint(x: nx, y: ny, pressure: pt.pressure, tiltX: pt.tiltX, tiltY: pt.tiltY, t: pt.t, nibAngleDeg: nextNib)
         }
         return copy
     }

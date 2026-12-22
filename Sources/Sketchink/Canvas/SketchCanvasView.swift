@@ -17,6 +17,7 @@ struct SketchCanvasRepresentable: NSViewRepresentable {
         _ = controller.activeToolID
         _ = controller.selectedStrokeIDs
         _ = controller.selectedImageIDs
+        nsView.refreshCursorIfToolChanged()
         nsView.needsDisplay = true
     }
 }
@@ -53,16 +54,32 @@ final class SketchCanvasNSView: NSView {
     private var lastEventTime: CFAbsoluteTime = 0
     private var smoothedPressure: Double = 0.55
 
-    // Eraser live sweep & hover cursor state
-    private var eraserCursorViewPoint: CGPoint?
+    // Hover pinpoint dot & eraser ring cursor state (replaces large macOS arrow over canvas)
+    private static let invisibleCursor: NSCursor = {
+        let img = NSImage(size: NSSize(width: 1, height: 1))
+        img.lockFocus()
+        NSColor.clear.set()
+        NSRect(x: 0, y: 0, width: 1, height: 1).fill()
+        img.unlockFocus()
+        return NSCursor(image: img, hotSpot: .zero)
+    }()
+
+    private var hoverCursorViewPoint: CGPoint?
+    private var liveChiselScreenAngleDeg: Double = 35.0
+    private var hasLiveTiltChiselAngle: Bool = false
     private var lastEraserWorldPoint: CGPoint?
     private var pendingErasedIDs: Set<UUID> = []
     private var trackingAreaRef: NSTrackingArea?
 
-    // Spacebar temporary hand pan & MPP 2.0 back-eraser auto-switch
+    // Spacebar temporary hand pan, MPP 2.0 back-eraser & multi-layer Sketchink palm guard
     private var isSpaceHeld = false
     private var stylusBackEraserActive = false
+    private var stylusInProximity = false
     private var toolBeforeStylusEraser: String?
+    private var activeStrokeIsTablet = false
+    private var lastStylusActivityTime: CFAbsoluteTime = 0
+    private var lastNonTabletCommittedID: UUID?
+    private var lastNonTabletCommittedTime: CFAbsoluteTime = 0
 
     // Trackpad rotation/zoom fallback snapshot
     private var trackpadRotateSnap: (baseAngle: Double, baseStrokes: [UUID: StrokeItem], baseImages: [UUID: ImageItem], pivot: CGPoint, isSelection: Bool, undoPushed: Bool)?
@@ -86,7 +103,7 @@ final class SketchCanvasNSView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -181,19 +198,54 @@ final class SketchCanvasNSView: NSView {
 
         ctx.restoreGState()
 
-        // 4. Screen-Space Overlays (Selection Box + Handles + Eraser Ring)
+        // 4. Screen-Space Overlays (Selection Box + Handles + Minimalist Hover Dot / Eraser Ring)
         if controller.hasSelection {
             drawSelectionOverlay(camera: camera, isDark: prefs.theme.isDarkResolved, in: ctx)
         }
 
-        if let eraserPt = eraserCursorViewPoint, effectiveToolID == ToolRegistry.eraserID {
-            drawEraserCursor(
-                at: eraserPt,
-                zoom: camera.zoom,
-                isDark: prefs.theme.isDarkResolved,
-                eraserMode: controller.eraserMode,
-                in: ctx
-            )
+        if let cursorPt = hoverCursorViewPoint {
+            let tid = effectiveToolID
+            if tid == ToolRegistry.eraserID {
+                drawEraserCursor(
+                    at: cursorPt,
+                    zoom: camera.zoom,
+                    isDark: prefs.theme.isDarkResolved,
+                    eraserMode: controller.eraserMode,
+                    in: ctx
+                )
+            } else if tid == ToolRegistry.markerID && controller.activeMarkerStyle.isChisel {
+                let hideNow = isActivelyDrawingInk && prefs.hideCursorWhileDrawing
+                if !hideNow && prefs.canvasCursorStyle != .none {
+                    drawChiselMarkerCursor(
+                        at: cursorPt,
+                        widthWorld: controller.currentStrokeWidth,
+                        style: controller.activeMarkerStyle,
+                        screenAngleDeg: currentChiselScreenAngleDeg,
+                        zoom: camera.zoom,
+                        isDark: prefs.theme.isDarkResolved,
+                        in: ctx
+                    )
+                }
+            } else if tid != ToolRegistry.lassoID {
+                let hideNow = isActivelyDrawingInk && prefs.hideCursorWhileDrawing
+                if !hideNow {
+                    drawCanvasCursorIndicator(
+                        style: prefs.canvasCursorStyle,
+                        at: cursorPt,
+                        isDark: prefs.theme.isDarkResolved,
+                        in: ctx
+                    )
+                }
+            }
+        }
+    }
+
+    private var isActivelyDrawingInk: Bool {
+        switch mode {
+        case .drawing, .drawingShape:
+            return true
+        default:
+            return false
         }
     }
 
@@ -338,32 +390,394 @@ final class SketchCanvasNSView: NSView {
             ctx.setLineDash(phase: 0, lengths: [4, 3])
         }
         ctx.strokeEllipse(in: rect)
+        // Tiny center pinpoint dot
+        let dotRect = CGRect(x: viewPt.x - 1.5, y: viewPt.y - 1.5, width: 3.0, height: 3.0)
+        ctx.setFillColor(ringColor.withAlphaComponent(0.75).cgColor)
+        ctx.fillEllipse(in: dotRect)
         ctx.restoreGState()
     }
 
-    // MARK: - Hover Cursor Tracking (shows exact Eraser size live)
+    /// Exact real-scale rotating rectangular chisel cursor preview shown while hovering with Chisel or Broad Flat Marker.
+    private func drawChiselMarkerCursor(
+        at viewPt: CGPoint,
+        widthWorld: Double,
+        style: MarkerStyle,
+        screenAngleDeg: Double,
+        zoom: Double,
+        isDark: Bool,
+        in ctx: CGContext
+    ) {
+        let screenW = min(max(CGFloat(widthWorld * zoom), 6.0), 320.0)
+        let screenH = max(screenW * CGFloat(style.nibAspectRatio), 2.4)
+        let rect = CGRect(x: -screenW * 0.5, y: -screenH * 0.5, width: screenW, height: screenH)
+        let cornerR = min(screenH * 0.28, 2.5)
+        let nibPath = CGPath(roundedRect: rect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
 
-    override func mouseMoved(with event: NSEvent) {
-        if effectiveToolID == ToolRegistry.eraserID {
-            eraserCursorViewPoint = convert(event.locationInWindow, from: nil)
-            needsDisplay = true
-        } else if eraserCursorViewPoint != nil {
-            eraserCursorViewPoint = nil
+        let ink = controller.activeColor
+        let fillTint = CGColor(srgbRed: CGFloat(ink.r), green: CGFloat(ink.g), blue: CGFloat(ink.b), alpha: 0.22)
+        let primaryStroke = (isDark ? NSColor.white.withAlphaComponent(0.90) : NSColor.black.withAlphaComponent(0.82)).cgColor
+        let casingStroke = (isDark ? NSColor.black.withAlphaComponent(0.55) : NSColor.white.withAlphaComponent(0.80)).cgColor
+
+        ctx.saveGState()
+        ctx.translateBy(x: viewPt.x, y: viewPt.y)
+        ctx.rotate(by: CGFloat(screenAngleDeg * .pi / 180.0))
+
+        // Translucent nib preview tint
+        ctx.addPath(nibPath)
+        ctx.setFillColor(fillTint)
+        ctx.fillPath()
+
+        // Outer contrast casing + crisp nib outline
+        ctx.addPath(nibPath)
+        ctx.setStrokeColor(casingStroke)
+        ctx.setLineWidth(2.6)
+        ctx.strokePath()
+
+        ctx.addPath(nibPath)
+        ctx.setStrokeColor(primaryStroke)
+        ctx.setLineWidth(1.2)
+        ctx.strokePath()
+
+        // Subtle center blade axis indicator so orientation reads instantaneously
+        if screenW >= 14 {
+            let axisHalf = screenW * 0.34
+            ctx.move(to: CGPoint(x: -axisHalf, y: 0))
+            ctx.addLine(to: CGPoint(x: axisHalf, y: 0))
+            ctx.setStrokeColor(primaryStroke)
+            ctx.setLineWidth(0.75)
+            ctx.strokePath()
+        }
+
+        ctx.restoreGState()
+    }
+
+    private var currentChiselScreenAngleDeg: Double {
+        if controller.markerTiltAutoRotate && hasLiveTiltChiselAngle {
+            return liveChiselScreenAngleDeg
+        }
+        return controller.markerNibAngleDeg
+    }
+
+    private func updateLiveChiselAngle(from event: NSEvent) {
+        guard controller.markerTiltAutoRotate, event.subtype == .tabletPoint else { return }
+        let tx = Double(event.tilt.x)
+        let ty = Double(event.tilt.y)
+        let mag = hypot(tx, ty)
+        // Only rotate when stylus has a clear directional lean (> ~9°); freeze cleanly when upright
+        guard mag > 0.14 else { return }
+        // Barrel vector in flipped screen coords is (tx, -ty); chisel flat face sits perpendicular (+90°)
+        var target = atan2(-ty, tx) * 180.0 / .pi + 90.0
+        target = target.truncatingRemainder(dividingBy: 180.0)
+        if target < 0 { target += 180.0 }
+
+        if !hasLiveTiltChiselAngle {
+            liveChiselScreenAngleDeg = target
+            hasLiveTiltChiselAngle = true
+        } else {
+            // Shortest angular delta modulo 180° (chisel rectangle is 180°-symmetric -> zero wild flips!)
+            var diff = target - liveChiselScreenAngleDeg
+            if diff > 90.0 { diff -= 180.0 }
+            if diff < -90.0 { diff += 180.0 }
+            liveChiselScreenAngleDeg += diff * 0.28
+            liveChiselScreenAngleDeg = liveChiselScreenAngleDeg.truncatingRemainder(dividingBy: 180.0)
+            if liveChiselScreenAngleDeg < 0 { liveChiselScreenAngleDeg += 180.0 }
+        }
+    }
+
+    /// Renders the user-selected minimalist canvas cursor / hover indicator.
+    private func drawCanvasCursorIndicator(style: CanvasCursorStyle, at viewPt: CGPoint, isDark: Bool, in ctx: CGContext) {
+        switch style {
+        case .none, .systemArrow:
+            return
+
+        case .dot:
+            drawStylusHoverDot(at: viewPt, isDark: isDark, in: ctx)
+
+        case .smallPlus:
+            drawCrosshairCursor(at: viewPt, armLength: 5.5, centerGap: 0.0, lineWidth: 1.25, showCenterDot: false, diagonal: false, isDark: isDark, in: ctx)
+
+        case .largePlus:
+            drawCrosshairCursor(at: viewPt, armLength: 12.0, centerGap: 2.8, lineWidth: 1.3, showCenterDot: true, diagonal: false, isDark: isDark, in: ctx)
+
+        case .crossX:
+            drawCrosshairCursor(at: viewPt, armLength: 5.2, centerGap: 0.0, lineWidth: 1.3, showCenterDot: false, diagonal: true, isDark: isDark, in: ctx)
+        }
+    }
+
+    private func drawCrosshairCursor(
+        at viewPt: CGPoint,
+        armLength: CGFloat,
+        centerGap: CGFloat,
+        lineWidth: CGFloat,
+        showCenterDot: Bool,
+        diagonal: Bool,
+        isDark: Bool,
+        in ctx: CGContext
+    ) {
+        let primaryColor = (isDark ? NSColor.white.withAlphaComponent(0.92) : NSColor.black.withAlphaComponent(0.84)).cgColor
+        let casingColor = (isDark ? NSColor.black.withAlphaComponent(0.55) : NSColor.white.withAlphaComponent(0.82)).cgColor
+
+        let path = CGMutablePath()
+        if diagonal {
+            let d = armLength * 0.7071
+            path.move(to: CGPoint(x: viewPt.x - d, y: viewPt.y - d))
+            path.addLine(to: CGPoint(x: viewPt.x + d, y: viewPt.y + d))
+            path.move(to: CGPoint(x: viewPt.x + d, y: viewPt.y - d))
+            path.addLine(to: CGPoint(x: viewPt.x - d, y: viewPt.y + d))
+        } else if centerGap > 0.5 {
+            path.move(to: CGPoint(x: viewPt.x - armLength, y: viewPt.y))
+            path.addLine(to: CGPoint(x: viewPt.x - centerGap, y: viewPt.y))
+            path.move(to: CGPoint(x: viewPt.x + centerGap, y: viewPt.y))
+            path.addLine(to: CGPoint(x: viewPt.x + armLength, y: viewPt.y))
+            path.move(to: CGPoint(x: viewPt.x, y: viewPt.y - armLength))
+            path.addLine(to: CGPoint(x: viewPt.x, y: viewPt.y - centerGap))
+            path.move(to: CGPoint(x: viewPt.x, y: viewPt.y + centerGap))
+            path.addLine(to: CGPoint(x: viewPt.x, y: viewPt.y + armLength))
+        } else {
+            path.move(to: CGPoint(x: viewPt.x - armLength, y: viewPt.y))
+            path.addLine(to: CGPoint(x: viewPt.x + armLength, y: viewPt.y))
+            path.move(to: CGPoint(x: viewPt.x, y: viewPt.y - armLength))
+            path.addLine(to: CGPoint(x: viewPt.x, y: viewPt.y + armLength))
+        }
+
+        ctx.saveGState()
+        ctx.setLineCap(.round)
+        // Subtle contrasting outer casing so the reticle stays crisp over any grid or ink color
+        ctx.addPath(path)
+        ctx.setStrokeColor(casingColor)
+        ctx.setLineWidth(lineWidth + 1.6)
+        ctx.strokePath()
+
+        ctx.addPath(path)
+        ctx.setStrokeColor(primaryColor)
+        ctx.setLineWidth(lineWidth)
+        ctx.strokePath()
+
+        if showCenterDot {
+            let dotR: CGFloat = 1.25
+            let dotRect = CGRect(x: viewPt.x - dotR, y: viewPt.y - dotR, width: dotR * 2, height: dotR * 2)
+            ctx.setFillColor(primaryColor)
+            ctx.fillEllipse(in: dotRect)
+        }
+        ctx.restoreGState()
+    }
+
+    /// Minimalist Apple-Pencil-style hover pinpoint dot ("malutka kuleczka") shown while hovering over the canvas.
+    private func drawStylusHoverDot(at viewPt: CGPoint, isDark: Bool, in ctx: CGContext) {
+        let r: CGFloat = 2.6
+        let dotRect = CGRect(x: viewPt.x - r, y: viewPt.y - r, width: r * 2, height: r * 2)
+        let ink = controller.activeColor
+        let inkLum = 0.299 * ink.r + 0.587 * ink.g + 0.114 * ink.b
+
+        // Ensure the tiny dot always stays crisp against both dark and light paper themes
+        let fillColor: CGColor
+        if (isDark && inkLum < 0.22) || (!isDark && inkLum > 0.82) {
+            fillColor = (isDark ? NSColor.white : NSColor.black).withAlphaComponent(0.88).cgColor
+        } else {
+            fillColor = CGColor(srgbRed: CGFloat(ink.r), green: CGFloat(ink.g), blue: CGFloat(ink.b), alpha: 0.92)
+        }
+        let ringColor = (isDark ? NSColor.white.withAlphaComponent(0.82) : NSColor.black.withAlphaComponent(0.55)).cgColor
+        let outerHalo = (isDark ? NSColor.black.withAlphaComponent(0.45) : NSColor.white.withAlphaComponent(0.75)).cgColor
+
+        ctx.saveGState()
+        // Subtle outer contrast halo
+        let haloRect = dotRect.insetBy(dx: -0.9, dy: -0.9)
+        ctx.setStrokeColor(outerHalo)
+        ctx.setLineWidth(1.2)
+        ctx.strokeEllipse(in: haloRect)
+
+        // Tiny solid core dot
+        ctx.setFillColor(fillColor)
+        ctx.fillEllipse(in: dotRect)
+
+        // Crisp hairline border
+        ctx.setStrokeColor(ringColor)
+        ctx.setLineWidth(0.9)
+        ctx.strokeEllipse(in: dotRect)
+        ctx.restoreGState()
+    }
+
+    // MARK: - Canvas Cursor Management (Zero OS Arrow While Drawing, Tiny Dot on Hover)
+
+    private var lastAppliedCursorSignature: String = ""
+
+    func refreshCursorIfToolChanged() {
+        let prefs = controller.preferences
+        let sig = "\(effectiveToolID)|\(prefs.canvasCursorStyle.rawValue)|\(prefs.hideCursorWhileDrawing)|\(prefs.markerStyle.rawValue)|\(Int(prefs.markerNibAngleDeg.rounded()))|\(prefs.markerTiltAutoRotate)"
+        guard sig != lastAppliedCursorSignature else { return }
+        lastAppliedCursorSignature = sig
+        guard let win = window, win.isVisible else { return }
+        let winPt = win.mouseLocationOutsideOfEventStream
+        guard bounds.contains(convert(winPt, from: nil)) else { return }
+        let showHover = !isActivelyDrawingInk || !prefs.hideCursorWhileDrawing
+        syncHoverAndCursor(windowPoint: winPt, showHoverDot: showHover)
+    }
+
+    private func isPointerDirectlyOverCanvas(windowPoint: NSPoint) -> Bool {
+        guard let root = window?.contentView else { return false }
+        let hit = root.hitTest(windowPoint)
+        return hit === self || (hit?.isDescendant(of: self) ?? false)
+    }
+
+    private func shouldHideSystemArrow(for toolID: String, drawingNow: Bool) -> Bool {
+        if isSpaceHeld { return false }
+        if toolID == ToolRegistry.lassoID { return false }
+        if toolID == ToolRegistry.eraserID { return true }
+        let prefs = controller.preferences
+        if drawingNow && prefs.hideCursorWhileDrawing {
+            return true
+        }
+        if toolID == ToolRegistry.markerID && prefs.markerStyle.isChisel {
+            return true
+        }
+        return prefs.canvasCursorStyle != .systemArrow
+    }
+
+    private func applyDesiredCursor(overCanvas: Bool) {
+        guard overCanvas else {
+            NSCursor.arrow.set()
+            return
+        }
+        if isSpaceHeld {
+            if case .handPan = mode {
+                NSCursor.closedHand.set()
+            } else {
+                NSCursor.openHand.set()
+            }
+        } else if shouldHideSystemArrow(for: effectiveToolID, drawingNow: isActivelyDrawingInk) {
+            Self.invisibleCursor.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func syncHoverAndCursor(windowPoint: NSPoint, showHoverDot: Bool) {
+        let overCanvas = isPointerDirectlyOverCanvas(windowPoint: windowPoint)
+        applyDesiredCursor(overCanvas: overCanvas)
+
+        let tid = effectiveToolID
+        let wantsOverlay: Bool
+        if !overCanvas || isSpaceHeld || tid == ToolRegistry.lassoID {
+            wantsOverlay = false
+        } else if tid == ToolRegistry.eraserID {
+            wantsOverlay = true
+        } else if tid == ToolRegistry.markerID && controller.activeMarkerStyle.isChisel {
+            wantsOverlay = showHoverDot && controller.preferences.canvasCursorStyle != .none
+        } else {
+            let style = controller.preferences.canvasCursorStyle
+            wantsOverlay = showHoverDot && style != .none && style != .systemArrow
+        }
+
+        let nextPt: CGPoint? = wantsOverlay ? convert(windowPoint, from: nil) : nil
+        let chiselNeedsLiveRedraw = (tid == ToolRegistry.markerID && controller.activeMarkerStyle.isChisel && wantsOverlay)
+        if hoverCursorViewPoint != nextPt || chiselNeedsLiveRedraw {
+            hoverCursorViewPoint = nextPt
             needsDisplay = true
         }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        syncHoverAndCursor(windowPoint: event.locationInWindow, showHoverDot: !isActivelyDrawingInk)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        syncHoverAndCursor(windowPoint: event.locationInWindow, showHoverDot: !isActivelyDrawingInk)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        if event.subtype == .tabletProximity {
+            handleTabletProximityEvent(event)
+            if !event.isEnteringProximity {
+                hoverCursorViewPoint = nil
+                applyDesiredCursor(overCanvas: isPointerDirectlyOverCanvas(windowPoint: event.locationInWindow))
+                needsDisplay = true
+                return
+            }
+        } else if event.subtype == .tabletPoint {
+            handleStylusPresence(event: event, isHover: true)
+            updateLiveChiselAngle(from: event)
+        }
+        syncHoverAndCursor(windowPoint: event.locationInWindow, showHoverDot: !isActivelyDrawingInk)
     }
 
     override func mouseExited(with event: NSEvent) {
-        if eraserCursorViewPoint != nil {
-            eraserCursorViewPoint = nil
+        NSCursor.arrow.set()
+        if hoverCursorViewPoint != nil {
+            hoverCursorViewPoint = nil
             needsDisplay = true
         }
     }
 
-    // MARK: - Stylus Proximity (MPP 2.0 Back-Eraser Auto-Switch)
+    // MARK: - Stylus Proximity & Multi-Layer Palm Guard (MPP 2.0 / Metapen M2)
+
+    private func handleStylusPresence(event: NSEvent?, isHover: Bool = false) {
+        let now = CFAbsoluteTimeGetCurrent()
+        lastStylusActivityTime = now
+
+        // 1. If a non-tablet (palm) stroke is currently in progress, abort & discard it immediately!
+        if !activeStrokeIsTablet {
+            switch mode {
+            case .drawing, .drawingShape:
+                activeStroke = nil
+                lastRawWorldPoint = nil
+                mode = .none
+                needsDisplay = true
+            case .erasingObject:
+                pendingErasedIDs.removeAll()
+                lastEraserWorldPoint = nil
+                mode = .none
+                needsDisplay = true
+            default:
+                break
+            }
+        }
+
+        // 2. If a stray non-tablet palm dot/stroke finished < 450ms right before the pen entered hover, prune it cleanly!
+        if let strayID = lastNonTabletCommittedID, (now - lastNonTabletCommittedTime) < 0.45 {
+            controller.pruneRecentStrayStroke(id: strayID)
+            lastNonTabletCommittedID = nil
+        }
+
+        // 3. Publish live telemetry when Preferences → Stylus & Palm is open
+        if let ev = event {
+            let p = isHover ? 0.0 : Double(ev.pressure)
+            controller.updateLiveStylusTelemetry(
+                inRange: true,
+                pressure: p,
+                tiltX: Double(ev.tilt.x),
+                tiltY: Double(ev.tilt.y),
+                isEraser: stylusBackEraserActive
+            )
+        }
+    }
+
+    private func shouldRejectNonTabletInk(toolID: String) -> Bool {
+        // Never block Lasso/Select so fingers can always tap handles/selections
+        guard toolID != ToolRegistry.lassoID else { return false }
+        let prefs = controller.preferences
+        if prefs.stylusOnlyDrawing {
+            return true
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        // Auto-clear stale proximity if the exit event fired while cursor was off-window
+        if stylusInProximity && lastStylusActivityTime > 0 && (now - lastStylusActivityTime) > 0.65 {
+            stylusInProximity = false
+        }
+        if stylusInProximity {
+            return true
+        }
+        let elapsedMs = (now - lastStylusActivityTime) * 1000.0
+        return lastStylusActivityTime > 0 && elapsedMs >= 0 && elapsedMs < prefs.palmGuardDelayMs
+    }
 
     override func tabletProximity(with event: NSEvent) {
+        handleTabletProximityEvent(event)
+    }
+
+    private func handleTabletProximityEvent(_ event: NSEvent) {
         if event.isEnteringProximity {
+            stylusInProximity = true
+            handleStylusPresence(event: nil, isHover: true)
             if event.pointingDeviceType == .eraser {
                 if !stylusBackEraserActive {
                     stylusBackEraserActive = true
@@ -377,12 +791,19 @@ final class SketchCanvasNSView: NSView {
                     toolBeforeStylusEraser = nil
                 }
             }
-        } else if stylusBackEraserActive {
-            stylusBackEraserActive = false
-            if let prev = toolBeforeStylusEraser {
-                controller.activeToolID = prev
-                toolBeforeStylusEraser = nil
+            controller.updateLiveStylusTelemetry(inRange: true, pressure: 0, tiltX: 0, tiltY: 0, isEraser: stylusBackEraserActive)
+        } else {
+            stylusInProximity = false
+            hoverCursorViewPoint = nil
+            lastStylusActivityTime = CFAbsoluteTimeGetCurrent()
+            if stylusBackEraserActive {
+                stylusBackEraserActive = false
+                if let prev = toolBeforeStylusEraser {
+                    controller.activeToolID = prev
+                    toolBeforeStylusEraser = nil
+                }
             }
+            controller.updateLiveStylusTelemetry(inRange: false, pressure: 0, tiltX: 0, tiltY: 0, isEraser: false)
         }
         needsDisplay = true
     }
@@ -413,17 +834,37 @@ final class SketchCanvasNSView: NSView {
     }
 
     private func beginToolInteraction(toolID: String, viewPt: CGPoint, worldPt: CGPoint, event: NSEvent) {
+        let isTablet = (event.subtype == .tabletPoint)
+        if isTablet {
+            handleStylusPresence(event: event, isHover: false)
+        } else if shouldRejectNonTabletInk(toolID: toolID) {
+            return
+        }
+        activeStrokeIsTablet = isTablet
+
         switch toolID {
         case ToolRegistry.penID, ToolRegistry.pencilID, ToolRegistry.brushID, ToolRegistry.markerID:
             if controller.hasSelection {
                 controller.clearSelection()
             }
+            if shouldHideSystemArrow(for: toolID, drawingNow: true) {
+                Self.invisibleCursor.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+            hoverCursorViewPoint = controller.preferences.hideCursorWhileDrawing ? nil : viewPt
             beginStroke(at: worldPt, event: event, toolID: toolID)
 
         case ToolRegistry.shapeID:
             if controller.hasSelection {
                 controller.clearSelection()
             }
+            if shouldHideSystemArrow(for: toolID, drawingNow: true) {
+                Self.invisibleCursor.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+            hoverCursorViewPoint = controller.preferences.hideCursorWhileDrawing ? nil : viewPt
             let kind = controller.activeShapeKind
             activeStroke = StrokeItem(
                 toolID: ToolRegistry.shapeID,
@@ -438,7 +879,8 @@ final class SketchCanvasNSView: NSView {
             needsDisplay = true
 
         case ToolRegistry.eraserID:
-            eraserCursorViewPoint = viewPt
+            Self.invisibleCursor.set()
+            hoverCursorViewPoint = viewPt
             lastEraserWorldPoint = worldPt
             controller.isActivelyDrawing = true
             if controller.eraserMode == .precise {
@@ -462,6 +904,9 @@ final class SketchCanvasNSView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if event.subtype == .tabletPoint {
+            handleStylusPresence(event: event, isHover: false)
+        }
         let viewPt = convert(event.locationInWindow, from: nil)
         let camera = controller.activeNote.camera
         let worldPt = camera.screenToWorld(viewPt, viewSize: bounds.size)
@@ -477,9 +922,21 @@ final class SketchCanvasNSView: NSView {
             needsDisplay = true
 
         case .drawing:
+            if shouldHideSystemArrow(for: effectiveToolID, drawingNow: true) {
+                Self.invisibleCursor.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+            hoverCursorViewPoint = controller.preferences.hideCursorWhileDrawing ? nil : viewPt
             appendStrokePoint(worldPt: worldPt, event: event)
 
         case .drawingShape(let startWorld, let kind):
+            if shouldHideSystemArrow(for: effectiveToolID, drawingNow: true) {
+                Self.invisibleCursor.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+            hoverCursorViewPoint = controller.preferences.hideCursorWhileDrawing ? nil : viewPt
             if var shape = activeStroke {
                 shape.points = StrokeRenderer.makeShapePoints(
                     kind: kind,
@@ -492,14 +949,16 @@ final class SketchCanvasNSView: NSView {
             }
 
         case .erasingObject:
-            eraserCursorViewPoint = viewPt
+            Self.invisibleCursor.set()
+            hoverCursorViewPoint = viewPt
             let prev = lastEraserWorldPoint ?? worldPt
             sweepObjectErase(from: prev, to: worldPt)
             lastEraserWorldPoint = worldPt
             needsDisplay = true
 
         case .erasingPrecise(var didModify):
-            eraserCursorViewPoint = viewPt
+            Self.invisibleCursor.set()
+            hoverCursorViewPoint = viewPt
             let prev = lastEraserWorldPoint ?? worldPt
             let radius = CGFloat(controller.currentStrokeWidth * 0.5)
             if controller.precisionEraseSegment(from: prev, to: worldPt, radius: radius) {
@@ -580,6 +1039,9 @@ final class SketchCanvasNSView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if event.subtype == .tabletPoint {
+            handleStylusPresence(event: event, isHover: true)
+        }
         switch mode {
         case .drawing, .drawingShape:
             finishStroke()
@@ -614,6 +1076,7 @@ final class SketchCanvasNSView: NSView {
             break
         }
         mode = .none
+        syncHoverAndCursor(windowPoint: event.locationInWindow, showHoverDot: true)
         needsDisplay = true
     }
 
@@ -633,7 +1096,29 @@ final class SketchCanvasNSView: NSView {
         }
     }
 
-    // MARK: - Stroke Construction (Pressure, Tilt, Velocity & Shift Straight-Line Snap)
+    // MARK: - Stroke Construction (Calibrated Metapen M2 Pressure, Tilt, Velocity & Shift Snap)
+
+    private func calibratedTabletPressure(raw: Double) -> Double {
+        let prefs = controller.preferences
+        guard prefs.pressureEnabled else { return 0.65 }
+        // MPP 2.0 / Metapen M2 real physical writing pressure sits in ~0.02..0.84;
+        // remap cleanly to 0..1 and apply user gamma + sensitivity strength for expressive response!
+        let normalized = min(max((raw - 0.02) / 0.82, 0.0), 1.0)
+        let curved = pow(normalized, max(prefs.pressureGamma, 0.25))
+        let sens = min(max(prefs.pressureSensitivity, 0.0), 1.0)
+        let blended = 0.60 * (1.0 - sens) + curved * sens
+        return min(max(blended, 0.03), 1.0)
+    }
+
+    private func calibratedTilt(from event: NSEvent) -> (Double, Double) {
+        let prefs = controller.preferences
+        guard prefs.tiltEnabled, event.subtype == .tabletPoint else { return (0.0, 0.0) }
+        let s = min(max(prefs.tiltSensitivity, 0.0), 1.2)
+        return (
+            min(max(Double(event.tilt.x) * s, -1.0), 1.0),
+            min(max(Double(event.tilt.y) * s, -1.0), 1.0)
+        )
+    }
 
     private func beginStroke(at worldPt: CGPoint, event: NSEvent, toolID: String) {
         let now = CFAbsoluteTimeGetCurrent()
@@ -642,16 +1127,27 @@ final class SketchCanvasNSView: NSView {
         lastRawWorldPoint = worldPt
 
         let isTablet = (event.subtype == .tabletPoint)
-        let initialP = isTablet ? max(Double(event.pressure), 0.08) : 0.62
+        if isTablet {
+            updateLiveChiselAngle(from: event)
+        }
+        let initialP = isTablet ? calibratedTabletPressure(raw: Double(event.pressure)) : 0.62
+        let (tx, ty) = calibratedTilt(from: event)
         smoothedPressure = initialP
+
+        let isMarker = (toolID == ToolRegistry.markerID)
+        let activeMStyle: MarkerStyle? = isMarker ? controller.activeMarkerStyle : nil
+        let worldNibAngle: Double? = (isMarker && controller.activeMarkerStyle.isChisel)
+            ? CanvasCamera.normalizeAngle180(currentChiselScreenAngleDeg - controller.activeNote.camera.rotationDeg)
+            : nil
 
         let firstPt = StrokePoint(
             x: Double(worldPt.x),
             y: Double(worldPt.y),
             pressure: initialP,
-            tiltX: isTablet ? Double(event.tilt.x) : 0.0,
-            tiltY: isTablet ? Double(event.tilt.y) : 0.0,
-            t: 0.0
+            tiltX: tx,
+            tiltY: ty,
+            t: 0.0,
+            nibAngleDeg: worldNibAngle
         )
 
         activeStroke = StrokeItem(
@@ -660,6 +1156,8 @@ final class SketchCanvasNSView: NSView {
             baseWidth: controller.currentStrokeWidth,
             opacity: controller.currentToolOpacity,
             rotationDeg: -controller.activeNote.camera.rotationDeg,
+            markerStyle: activeMStyle,
+            nibAngleDeg: worldNibAngle,
             points: [firstPt]
         )
         mode = .drawing
@@ -668,32 +1166,9 @@ final class SketchCanvasNSView: NSView {
     }
 
     private func appendStrokePoint(worldPt: CGPoint, event: NSEvent) {
-        guard var stroke = activeStroke, let first = stroke.points.first else { return }
+        guard var stroke = activeStroke else { return }
         let now = CFAbsoluteTimeGetCurrent()
         let dt = max(now - lastEventTime, 0.002)
-
-        // Holding Shift (or resting 2nd finger mid-stroke via IiyamaTouch) snaps to a crisp straight line!
-        if event.modifierFlags.contains(.shift) {
-            let start = first.cgPoint
-            var target = worldPt
-            let dx = target.x - start.x
-            let dy = target.y - start.y
-            let dist = hypot(dx, dy)
-            if dist > 8 {
-                let rawAngle = atan2(dy, dx)
-                let snapStep = CGFloat.pi / 4.0
-                let nearest = (rawAngle / snapStep).rounded() * snapStep
-                if abs(rawAngle - nearest) < 0.14 {
-                    target = CGPoint(x: start.x + cos(nearest) * dist, y: start.y + sin(nearest) * dist)
-                }
-            }
-            let endPt = StrokePoint(x: Double(target.x), y: Double(target.y), pressure: 0.72, tiltX: 0, tiltY: 0, t: now - strokeStartTime)
-            stroke.points = [first, endPt]
-            activeStroke = stroke
-            lastEventTime = now
-            needsDisplay = true
-            return
-        }
 
         let prevRaw = lastRawWorldPoint ?? worldPt
         let dist = hypot(worldPt.x - prevRaw.x, worldPt.y - prevRaw.y)
@@ -708,25 +1183,34 @@ final class SketchCanvasNSView: NSView {
         let sy = lastPt.y + (Double(worldPt.y) - lastPt.y) * alpha
 
         let isTablet = (event.subtype == .tabletPoint)
+        if isTablet {
+            updateLiveChiselAngle(from: event)
+        }
         let rawPressure: Double
-        if isTablet && event.pressure > 0.001 {
-            let sens = controller.preferences.pressureSensitivity
-            rawPressure = 0.5 + (Double(event.pressure) - 0.5) * (0.4 + sens * 0.9)
+        if isTablet {
+            rawPressure = calibratedTabletPressure(raw: Double(event.pressure))
+            // Snappy pressure tracking for real MPP 2.0 stylus (no sluggish lag)
+            smoothedPressure = smoothedPressure * 0.24 + rawPressure * 0.76
         } else {
             // Subtle organic velocity dynamics for finger & mouse drawing
             let speed = Double(dist) * controller.activeNote.camera.zoom / dt
             let velNorm = min(max(1.0 - (speed - 140.0) / 1400.0, 0.28), 0.88)
-            rawPressure = velNorm
+            rawPressure = controller.preferences.pressureEnabled ? velNorm : 0.65
+            smoothedPressure = smoothedPressure * 0.62 + rawPressure * 0.38
         }
-        smoothedPressure = smoothedPressure * 0.68 + min(max(rawPressure, 0.06), 1.0) * 0.32
+        let (tx, ty) = calibratedTilt(from: event)
+        let worldNibAngle: Double? = (stroke.toolID == ToolRegistry.markerID && (stroke.markerStyle?.isChisel ?? false))
+            ? CanvasCamera.normalizeAngle180(currentChiselScreenAngleDeg - controller.activeNote.camera.rotationDeg)
+            : nil
 
         stroke.points.append(StrokePoint(
             x: sx,
             y: sy,
             pressure: smoothedPressure,
-            tiltX: isTablet ? Double(event.tilt.x) : 0.0,
-            tiltY: isTablet ? Double(event.tilt.y) : 0.0,
-            t: now - strokeStartTime
+            tiltX: tx,
+            tiltY: ty,
+            t: now - strokeStartTime,
+            nibAngleDeg: worldNibAngle
         ))
         activeStroke = stroke
         lastRawWorldPoint = worldPt
@@ -737,8 +1221,15 @@ final class SketchCanvasNSView: NSView {
     private func finishStroke() {
         if let stroke = activeStroke {
             controller.addStroke(stroke)
+            if !activeStrokeIsTablet {
+                lastNonTabletCommittedID = stroke.id
+                lastNonTabletCommittedTime = CFAbsoluteTimeGetCurrent()
+            } else {
+                lastNonTabletCommittedID = nil
+            }
         }
         activeStroke = nil
+        activeStrokeIsTablet = false
         lastRawWorldPoint = nil
         controller.isActivelyDrawing = false
     }
@@ -1042,6 +1533,10 @@ final class SketchCanvasNSView: NSView {
             case "v", "s": controller.selectTool(ToolRegistry.lassoID); return
             case "[": controller.adjustCurrentWidth(byFactor: 0.85); return
             case "]": controller.adjustCurrentWidth(byFactor: 1.18); return
+            case ",":
+                if effectiveToolID == ToolRegistry.markerID { controller.stepMarkerNibAngle(by: -15.0); return }
+            case ".":
+                if effectiveToolID == ToolRegistry.markerID { controller.stepMarkerNibAngle(by: 15.0); return }
             default: break
             }
         }
@@ -1052,7 +1547,12 @@ final class SketchCanvasNSView: NSView {
     override func keyUp(with event: NSEvent) {
         if event.keyCode == 49 {
             isSpaceHeld = false
-            NSCursor.arrow.set()
+            if let win = window {
+                let winPt = win.mouseLocationOutsideOfEventStream
+                syncHoverAndCursor(windowPoint: winPt, showHoverDot: !isActivelyDrawingInk)
+            } else {
+                NSCursor.arrow.set()
+            }
             return
         }
         super.keyUp(with: event)

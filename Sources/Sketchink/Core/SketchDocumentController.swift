@@ -18,6 +18,9 @@ final class SketchDocumentController: ObservableObject {
             if oldValue.globalHotkey != preferences.globalHotkey {
                 onHotkeyChanged?(preferences.globalHotkey)
             }
+            if oldValue.captureHotkey != preferences.captureHotkey {
+                onCaptureHotkeyChanged?(preferences.captureHotkey)
+            }
             if oldValue.showInDock != preferences.showInDock {
                 onDockPolicyChanged?(preferences.showInDock)
             }
@@ -65,6 +68,13 @@ final class SketchDocumentController: ObservableObject {
     @Published var bridgeConnected: Bool = false
     /// Mirrors IiyamaTouch's active 1-finger mode for Sketchink ("panScroll" or "leftDrag").
     @Published var oneFingerMode: String = "panScroll"
+    /// Live Metapen / MPP 2.0 stylus telemetry (shown in Preferences → Stylus & Palm).
+    @Published var liveStylusInRange: Bool = false
+    @Published var liveStylusPressure: Double = 0.0
+    @Published var liveStylusTiltX: Double = 0.0
+    @Published var liveStylusTiltY: Double = 0.0
+    @Published var liveStylusIsEraser: Bool = false
+    @Published var isPreferencesOpen: Bool = false
     @Published var statusToast: String? = nil
     @Published var canvasRedrawToken: Int = 0
     @Published var thumbnailRevision: Int = 0
@@ -90,11 +100,13 @@ final class SketchDocumentController: ObservableObject {
     let bridge = IiyamaBridgeClient()
 
     var onHotkeyChanged: ((HotkeyShortcut) -> Void)?
+    var onCaptureHotkeyChanged: ((HotkeyShortcut) -> Void)?
     var onDockPolicyChanged: ((Bool) -> Void)?
     var onAlwaysOnTopChanged: ((Bool) -> Void)?
     var onWindowLayoutChanged: (() -> Void)?
     var onRequestOpenPreferences: (() -> Void)?
     var onRequestHideCanvas: (() -> Void)?
+    var onRequestStartCapture: (() -> Void)?
 
     /// Provided by active SketchCanvasView so bridge screen CGPoints map cleanly to view coordinates.
     var screenCGPointToViewPoint: ((CGPoint) -> CGPoint)?
@@ -177,6 +189,31 @@ final class SketchDocumentController: ObservableObject {
     var activeShapeKind: ShapeKind {
         get { preferences.shapeKind }
         set { preferences.shapeKind = newValue }
+    }
+
+    var activeMarkerStyle: MarkerStyle {
+        get { preferences.markerStyle }
+        set { preferences.markerStyle = newValue }
+    }
+
+    var markerNibAngleDeg: Double {
+        get { preferences.markerNibAngleDeg }
+        set {
+            var a = newValue.truncatingRemainder(dividingBy: 180.0)
+            if a < 0 { a += 180.0 }
+            preferences.markerNibAngleDeg = a
+        }
+    }
+
+    var markerTiltAutoRotate: Bool {
+        get { preferences.markerTiltAutoRotate }
+        set { preferences.markerTiltAutoRotate = newValue }
+    }
+
+    func stepMarkerNibAngle(by delta: Double) {
+        markerTiltAutoRotate = false
+        markerNibAngleDeg = markerNibAngleDeg + delta
+        showToast("Marker Angle \(Int(markerNibAngleDeg.rounded()))°")
     }
 
     var hasSelection: Bool {
@@ -451,6 +488,27 @@ final class SketchDocumentController: ObservableObject {
         activeNote.strokes.append(stroke)
         markDirtyAndScheduleAutosave()
         canvasRedrawToken += 1
+    }
+
+    /// Silently prunes a stray palm mark if a non-tablet stroke finished milliseconds before the stylus arrived.
+    func pruneRecentStrayStroke(id: UUID) {
+        guard let last = activeNote.strokes.last, last.id == id else { return }
+        activeNote.strokes.removeLast()
+        if !undoStack.isEmpty {
+            undoStack.removeLast()
+            updateUndoFlags()
+        }
+        markDirtyAndScheduleAutosave()
+        canvasRedrawToken += 1
+    }
+
+    func updateLiveStylusTelemetry(inRange: Bool, pressure: Double, tiltX: Double, tiltY: Double, isEraser: Bool) {
+        guard isPreferencesOpen else { return }
+        liveStylusInRange = inRange
+        liveStylusPressure = pressure
+        liveStylusTiltX = tiltX
+        liveStylusTiltY = tiltY
+        liveStylusIsEraser = isEraser
     }
 
     func eraseStrokes(ids: Set<UUID>) {
@@ -736,6 +794,65 @@ final class SketchDocumentController: ObservableObject {
         markDirtyAndScheduleAutosave()
         showToast("Image Pasted · Twist 2F to Rotate")
         return true
+    }
+
+    // MARK: - Import Annotated Quick Screenshot into Notes Library
+
+    func importAnnotatedScreenshotAsNote(capture: CapturedScreenshot, strokes: [StrokeItem]) {
+        flushAutosave()
+        guard let filename = store.saveImageAsset(capture.image) else {
+            showToast("Could Not Save Screenshot")
+            return
+        }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "d MMM, HH:mm"
+        let halfW = Double(capture.logicalSize.width) * 0.5
+        let halfH = Double(capture.logicalSize.height) * 0.5
+
+        let item = ImageItem(
+            assetFilename: filename,
+            centerX: 0.0,
+            centerY: 0.0,
+            width: Double(capture.logicalSize.width),
+            height: Double(capture.logicalSize.height),
+            rotationDeg: 0.0
+        )
+        let centeredStrokes = strokes.map { s -> StrokeItem in
+            var copy = s
+            copy.points = s.points.map { pt in
+                StrokePoint(
+                    x: pt.x - halfW,
+                    y: pt.y - halfH,
+                    pressure: pt.pressure,
+                    tiltX: pt.tiltX,
+                    tiltY: pt.tiltY,
+                    t: pt.t,
+                    nibAngleDeg: pt.nibAngleDeg
+                )
+            }
+            return copy
+        }
+
+        let viewSize = currentCanvasViewSize?() ?? CGSize(width: 1400, height: 900)
+        let safeW = max(Double(viewSize.width) - 220.0, 200.0)
+        let safeH = max(Double(viewSize.height) - 160.0, 200.0)
+        let fitZ = min(safeW / max(Double(capture.logicalSize.width), 1.0), safeH / max(Double(capture.logicalSize.height), 1.0))
+
+        var note = SketchNote(title: "Screenshot · \(formatter.string(from: Date()))")
+        note.images = [item]
+        note.strokes = centeredStrokes
+        note.camera = CanvasCamera(centerX: 0, centerY: 0, zoom: min(max(fitZ, 0.18), 1.5), rotationDeg: 0)
+
+        activeNote = note
+        clearSelection(syncBridge: false)
+        undoStack.removeAll()
+        redoStack.removeAll()
+        updateUndoFlags()
+        saveImmediately()
+        syncBridgeState()
+        canvasRedrawToken += 1
+        showToast("Saved Screenshot to Notes")
     }
 
     func copySelectionOrCanvasToClipboard() {

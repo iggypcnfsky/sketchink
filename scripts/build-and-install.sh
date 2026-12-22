@@ -60,6 +60,8 @@ cat > "$BUILD_APP/Contents/Info.plist" <<EOF
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Sketchink captures selected screen regions so you can annotate them and copy straight to the clipboard.</string>
 </dict>
 </plist>
 EOF

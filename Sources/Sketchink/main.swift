@@ -12,11 +12,13 @@ final class SketchCanvasWindow: NSWindow {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let controller = SketchDocumentController()
     private let hotkeyManager = GlobalHotkeyManager()
+    private let captureService = ScreenCaptureService()
 
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var canvasWindow: SketchCanvasWindow?
     private var preferencesWindow: NSWindow?
+    private var quickAnnotateController: QuickAnnotateWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -29,7 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupMenuBar()
         setupCallbacks()
 
-        hotkeyManager.register(shortcut: controller.preferences.globalHotkey)
+        hotkeyManager.register(shortcut: controller.preferences.globalHotkey, for: .toggleCanvas)
+        hotkeyManager.register(shortcut: controller.preferences.captureHotkey, for: .captureAnnotate)
 
         // Open the canvas immediately on first launch unless launched silently at login
         if !ProcessInfo.processInfo.arguments.contains("--background") {
@@ -40,7 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         controller.flushAutosave()
         controller.bridge.stop()
-        hotkeyManager.unregister()
+        hotkeyManager.unregisterAll()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -51,12 +54,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: - Wiring
 
     private func setupCallbacks() {
-        hotkeyManager.onHotkeyPressed = { [weak self] in
-            self?.toggleCanvas()
+        hotkeyManager.onAction = { [weak self] action in
+            switch action {
+            case .toggleCanvas:
+                self?.toggleCanvas()
+            case .captureAnnotate:
+                self?.startScreenshotCapture()
+            }
         }
 
         controller.onHotkeyChanged = { [weak self] shortcut in
-            self?.hotkeyManager.register(shortcut: shortcut)
+            self?.hotkeyManager.register(shortcut: shortcut, for: .toggleCanvas)
+            self?.updateStatusItemTooltip()
+        }
+
+        controller.onCaptureHotkeyChanged = { [weak self] shortcut in
+            self?.hotkeyManager.register(shortcut: shortcut, for: .captureAnnotate)
+            self?.updateStatusItemTooltip()
+        }
+
+        controller.onRequestStartCapture = { [weak self] in
+            self?.startScreenshotCapture()
         }
 
         controller.onDockPolicyChanged = { [weak self] show in
@@ -92,9 +110,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // App Menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "Sketchink")
-        appMenu.addItem(withTitle: "Preferences…", action: #selector(menuOpenPreferences), keyEquivalent: ",")
+        let prefsItem = appMenu.addItem(withTitle: "Preferences…", action: #selector(menuOpenPreferences), keyEquivalent: ",")
+        prefsItem.target = self
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide Sketchink", action: #selector(menuHideCanvas), keyEquivalent: "h")
+        let hideAppItem = appMenu.addItem(withTitle: "Hide Sketchink", action: #selector(menuHideCanvas), keyEquivalent: "h")
+        hideAppItem.target = self
         appMenu.addItem(withTitle: "Quit Sketchink", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
@@ -102,34 +122,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // File Menu
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
-        fileMenu.addItem(withTitle: "New Note", action: #selector(menuNewNote), keyEquivalent: "n")
-        fileMenu.addItem(withTitle: "Export PNG…", action: #selector(menuExportPNG), keyEquivalent: "e")
+        let newNoteItem = fileMenu.addItem(withTitle: "New Note", action: #selector(menuNewNote), keyEquivalent: "n")
+        newNoteItem.target = self
+        // Empty keyEquivalent so GlobalHotkeyManager owns ⇧⌘S globally + locally with zero conflict
+        let captureItem = NSMenuItem(title: "Capture & Annotate Screenshot", action: #selector(menuCaptureScreenshot), keyEquivalent: "")
+        captureItem.target = self
+        fileMenu.addItem(captureItem)
+        let exportItem = fileMenu.addItem(withTitle: "Export PNG…", action: #selector(menuExportPNG), keyEquivalent: "e")
+        exportItem.target = self
         fileMenu.addItem(.separator())
-        fileMenu.addItem(withTitle: "Hide Canvas", action: #selector(menuHideCanvas), keyEquivalent: "w")
+        let hideCanvasItem = fileMenu.addItem(withTitle: "Hide Canvas", action: #selector(menuHideCanvas), keyEquivalent: "w")
+        hideCanvasItem.target = self
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
         // Edit Menu
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: #selector(menuUndo), keyEquivalent: "z")
+        let undoItem = editMenu.addItem(withTitle: "Undo", action: #selector(menuUndo), keyEquivalent: "z")
+        undoItem.target = self
         let redoItem = NSMenuItem(title: "Redo", action: #selector(menuRedo), keyEquivalent: "Z")
         redoItem.keyEquivalentModifierMask = [.command, .shift]
+        redoItem.target = self
         editMenu.addItem(redoItem)
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Copy", action: #selector(menuCopy), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(menuPaste), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Duplicate", action: #selector(menuDuplicate), keyEquivalent: "d")
-        editMenu.addItem(withTitle: "Select All", action: #selector(menuSelectAll), keyEquivalent: "a")
+        let copyItem = editMenu.addItem(withTitle: "Copy", action: #selector(menuCopy), keyEquivalent: "c")
+        copyItem.target = self
+        let pasteItem = editMenu.addItem(withTitle: "Paste", action: #selector(menuPaste), keyEquivalent: "v")
+        pasteItem.target = self
+        let dupItem = editMenu.addItem(withTitle: "Duplicate", action: #selector(menuDuplicate), keyEquivalent: "d")
+        dupItem.target = self
+        let selectAllItem = editMenu.addItem(withTitle: "Select All", action: #selector(menuSelectAll), keyEquivalent: "a")
+        selectAllItem.target = self
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
         // View Menu
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
-        viewMenu.addItem(withTitle: "Fit Content", action: #selector(menuFitContent), keyEquivalent: "0")
-        viewMenu.addItem(withTitle: "Zoom In", action: #selector(menuZoomIn), keyEquivalent: "+")
-        viewMenu.addItem(withTitle: "Zoom Out", action: #selector(menuZoomOut), keyEquivalent: "-")
+        let fitItem = viewMenu.addItem(withTitle: "Fit Content", action: #selector(menuFitContent), keyEquivalent: "0")
+        fitItem.target = self
+        let zoomInItem = viewMenu.addItem(withTitle: "Zoom In", action: #selector(menuZoomIn), keyEquivalent: "+")
+        zoomInItem.target = self
+        let zoomOutItem = viewMenu.addItem(withTitle: "Zoom Out", action: #selector(menuZoomOut), keyEquivalent: "-")
+        zoomOutItem.target = self
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
@@ -139,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func menuOpenPreferences() { openPreferences() }
     @objc private func menuHideCanvas() { hideCanvas() }
     @objc private func menuNewNote() { controller.createNewNote() }
+    @objc private func menuCaptureScreenshot() { startScreenshotCapture() }
     @objc private func menuExportPNG() { controller.exportActiveNotePanel(format: "png") }
     @objc private func menuUndo() { controller.undo() }
     @objc private func menuRedo() { controller.redo() }
@@ -156,11 +193,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = statusItem.button {
             btn.image = NSImage(systemSymbolName: "scribble.variable", accessibilityDescription: "Sketchink")
-            btn.toolTip = "Sketchink (\(controller.preferences.globalHotkey.displayString) · Left-click: Toggle Canvas, Right-click: Quick Menu)"
             btn.action = #selector(handleStatusBarClick(_:))
             btn.target = self
             btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+        updateStatusItemTooltip()
 
         let host = NSHostingController(
             rootView: MenuBarPopoverView(
@@ -168,6 +205,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 toggleCanvas: { [weak self] in
                     self?.popover.performClose(nil)
                     self?.toggleCanvas()
+                },
+                startCapture: { [weak self] in
+                    self?.popover.performClose(nil)
+                    self?.startScreenshotCapture()
                 },
                 openNewNote: { [weak self] in
                     self?.popover.performClose(nil)
@@ -189,7 +230,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         popover.behavior = .transient
         popover.animates = true
         popover.contentViewController = host
-        popover.contentSize = NSSize(width: 296, height: 340)
+        popover.contentSize = NSSize(width: 296, height: 382)
+    }
+
+    private func updateStatusItemTooltip() {
+        statusItem?.button?.toolTip = "Sketchink (\(controller.preferences.globalHotkey.displayString) Toggle · \(controller.preferences.captureHotkey.displayString) Capture & Annotate)"
+    }
+
+    // MARK: - Interactive Screen-Capture & Floating Quick Annotate (`⇧⌘S`)
+
+    func startScreenshotCapture() {
+        guard !captureService.isSelecting else { return }
+        popover?.performClose(nil)
+        closeQuickAnnotate()
+
+        let wasCanvasVisible = (canvasWindow?.isVisible == true)
+        if wasCanvasVisible {
+            canvasWindow?.orderOut(nil)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            guard let self else { return }
+            self.captureService.beginInteractiveRegionCapture(
+                onPermissionNeeded: { [weak self] in
+                    guard let self else { return }
+                    if wasCanvasVisible {
+                        self.showCanvas()
+                    }
+                    self.presentScreenRecordingPermissionAlert()
+                },
+                completion: { [weak self] capture in
+                    guard let self else { return }
+                    if let capture {
+                        self.presentQuickAnnotate(capture: capture)
+                    } else if wasCanvasVisible {
+                        self.showCanvas()
+                    }
+                }
+            )
+        }
+    }
+
+    private func presentQuickAnnotate(capture: CapturedScreenshot) {
+        closeQuickAnnotate()
+        let qa = QuickAnnotateWindowController(capture: capture, documentController: controller)
+        qa.onCopyAndClose = { [weak self] in
+            self?.closeQuickAnnotate()
+        }
+        qa.onCancel = { [weak self] in
+            self?.closeQuickAnnotate()
+        }
+        qa.onRetake = { [weak self] in
+            self?.closeQuickAnnotate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                self?.startScreenshotCapture()
+            }
+        }
+        qa.onOpenInSketchink = { [weak self] cap, strokes in
+            guard let self else { return }
+            self.closeQuickAnnotate()
+            self.controller.importAnnotatedScreenshotAsNote(capture: cap, strokes: strokes)
+            self.showCanvas()
+        }
+        quickAnnotateController = qa
+        qa.show()
+    }
+
+    private func closeQuickAnnotate() {
+        quickAnnotateController?.close()
+        quickAnnotateController = nil
+    }
+
+    private func presentScreenRecordingPermissionAlert() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Screen Recording Permission Required"
+        alert.informativeText = "Allow Sketchink in System Settings → Privacy & Security → Screen & System Audio Recording so ⇧⌘S can capture and annotate screen regions directly over your desktop."
+        alert.addButton(withTitle: "Open Screen Recording Settings")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 
     @objc private func handleStatusBarClick(_ sender: AnyObject?) {
@@ -305,9 +429,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === preferencesWindow {
+            controller.isPreferencesOpen = false
+        }
+    }
+
     // MARK: - Preferences Window
 
     func openPreferences() {
+        controller.isPreferencesOpen = true
         if let existing = preferencesWindow {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -315,12 +446,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 680, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 610),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         win.title = "Sketchink Preferences"
+        win.delegate = self
         win.isReleasedWhenClosed = false
         win.center()
         win.contentView = NSHostingView(rootView: PreferencesWindowView(controller: controller))

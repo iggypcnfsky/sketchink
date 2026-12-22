@@ -6,6 +6,7 @@ import AppKit
 struct SideToolDockView: View {
     @ObservedObject var controller: SketchDocumentController
     @State private var showColorPopover = false
+    @State private var showMarkerAnglePopover = false
 
     private var activeTool: BuiltInTool { controller.activeTool }
 
@@ -193,12 +194,14 @@ struct SideToolDockView: View {
         .fixedSize()
     }
 
-    // MARK: - Secondary Contextual Column (Matching 44pt Uniform Capsule Width)
+    // MARK: - Secondary Contextual Column (Chunky 56pt Finger-Friendly Touch Sliders & Tool Variants)
 
     @ViewBuilder
     private var contextualControlsColumn: some View {
+        let dockOnLeft = (controller.preferences.dockSide == .left)
         let hasAnyControl = activeTool.supportsWidthSlider
             || activeTool.supportsOpacitySlider
+            || activeTool.category == .marker
             || activeTool.category == .eraser
             || activeTool.category == .shape
 
@@ -212,12 +215,12 @@ struct SideToolDockView: View {
                             label: formattedWidth(controller.currentStrokeWidth),
                             iconName: "circle.fill",
                             tint: activeTool.supportsColor ? Color(nsColor: controller.activeColor.nsColor) : Color.accentColor,
-                            trackHeight: 136,
+                            trackHeight: 152,
                             onDraggingChanged: { dragging in
                                 controller.isAdjustingBrushSize = dragging
                             }
                         )
-                        .help("\(activeTool.displayName) Size — drag smoothly or press [ / ]")
+                        .help("\(activeTool.displayName) Size — drag or swipe finger up/down, or press [ / ]")
                     }
 
                     if activeTool.supportsOpacitySlider {
@@ -227,12 +230,79 @@ struct SideToolDockView: View {
                             label: "\(Int((controller.currentToolOpacity * 100).rounded()))%",
                             iconName: "drop.halffull",
                             tint: Color.accentColor,
-                            trackHeight: 88,
+                            trackHeight: 96,
                             onDraggingChanged: { dragging in
                                 controller.isAdjustingBrushSize = dragging
                             }
                         )
-                        .help("\(activeTool.displayName) Opacity")
+                        .help("\(activeTool.displayName) Opacity — drag or swipe finger up/down")
+                    }
+
+                    // Marker Variants (Chisel / Flat Calligraphy / Round) + Live Rotatable Nib Angle Dial
+                    if activeTool.category == .marker {
+                        VStack(spacing: 5) {
+                            ForEach(MarkerStyle.allCases) { style in
+                                let selected = (controller.activeMarkerStyle == style)
+                                Button {
+                                    controller.activeMarkerStyle = style
+                                    controller.showToast("\(style.label) Marker")
+                                } label: {
+                                    VStack(spacing: 3) {
+                                        MarkerStyleMiniGlyph(style: style, angleDeg: controller.markerNibAngleDeg, selected: selected)
+                                            .frame(width: 22, height: 15)
+                                        Text(style.label)
+                                            .font(.system(size: 8.5, weight: selected ? .semibold : .medium))
+                                    }
+                                    .foregroundStyle(selected ? Color.white : Color.primary)
+                                    .frame(width: 44, height: 36)
+                                    .background(
+                                        Capsule()
+                                            .fill(selected ? Color.accentColor : Color.primary.opacity(0.05))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .help(style.helpText)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                        .frame(width: 56)
+                        .liquidGlassCapsule()
+
+                        if controller.activeMarkerStyle.isChisel {
+                            VStack(spacing: 5) {
+                                Button {
+                                    showMarkerAnglePopover.toggle()
+                                } label: {
+                                    VStack(spacing: 2) {
+                                        ZStack {
+                                            Circle()
+                                                .strokeBorder(Color.primary.opacity(0.18), lineWidth: 1)
+                                                .frame(width: 28, height: 28)
+                                            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                                                .fill(Color.accentColor)
+                                                .frame(width: 18, height: controller.activeMarkerStyle == .broadFlat ? 3.2 : 5.2)
+                                                .rotationEffect(.degrees(controller.markerNibAngleDeg))
+                                        }
+                                        Text(controller.markerTiltAutoRotate ? "Tilt" : "\(Int(controller.markerNibAngleDeg.rounded()))°")
+                                            .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                                            .foregroundStyle(.primary)
+                                    }
+                                    .frame(width: 44, height: 46)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(Color.primary.opacity(0.05))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .help("Chisel Nib Angle — tap to rotate or enable Metapen Tilt auto-rotation (, / .)")
+                                .popover(isPresented: $showMarkerAnglePopover, arrowEdge: dockOnLeft ? .trailing : .leading) {
+                                    ChiselAnglePopoverView(controller: controller)
+                                }
+                            }
+                            .padding(.vertical, 6)
+                            .frame(width: 56)
+                            .liquidGlassCapsule()
+                        }
                     }
 
                     // Eraser Mode Switcher: Brush (Precise) vs Object (Whole Stroke)
@@ -246,12 +316,12 @@ struct SideToolDockView: View {
                                 } label: {
                                     VStack(spacing: 2) {
                                         Image(systemName: mode.symbolName)
-                                            .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                                            .font(.system(size: 14, weight: selected ? .semibold : .regular))
                                         Text(mode.label)
-                                            .font(.system(size: 8.5, weight: selected ? .semibold : .medium))
+                                            .font(.system(size: 9, weight: selected ? .semibold : .medium))
                                     }
                                     .foregroundStyle(selected ? Color.white : Color.primary)
-                                    .frame(width: 34, height: 38)
+                                    .frame(width: 44, height: 40)
                                     .background(
                                         Capsule()
                                             .fill(selected ? (mode == .object ? Color.red.opacity(0.88) : Color.accentColor) : Color.primary.opacity(0.05))
@@ -261,23 +331,23 @@ struct SideToolDockView: View {
                                 .help(mode.helpText)
                             }
                         }
-                        .padding(.vertical, 5)
-                        .frame(width: 44)
+                        .padding(.vertical, 6)
+                        .frame(width: 56)
                         .liquidGlassCapsule()
                     }
 
                     // Shape Sub-Tool Selector: Line, Arrow, Rectangle, Circle
                     if activeTool.category == .shape {
-                        VStack(spacing: 4) {
+                        VStack(spacing: 5) {
                             ForEach(ShapeKind.allCases) { kind in
                                 let selected = (controller.activeShapeKind == kind)
                                 Button {
                                     controller.activeShapeKind = kind
                                 } label: {
                                     Image(systemName: kind.symbolName)
-                                        .font(.system(size: 13.5, weight: selected ? .semibold : .regular))
+                                        .font(.system(size: 14.5, weight: selected ? .semibold : .regular))
                                         .foregroundStyle(selected ? Color.white : Color.primary)
-                                        .frame(width: 34, height: 34)
+                                        .frame(width: 40, height: 36)
                                         .background(
                                             Circle()
                                                 .fill(selected ? Color.accentColor : Color.primary.opacity(0.05))
@@ -287,8 +357,8 @@ struct SideToolDockView: View {
                                 .help("\(kind.label) (hold Shift / 2nd finger to snap)")
                             }
                         }
-                        .padding(.vertical, 5)
-                        .frame(width: 44)
+                        .padding(.vertical, 6)
+                        .frame(width: 56)
                         .liquidGlassCapsule()
                     }
                 }
@@ -468,7 +538,154 @@ private struct LiquidColorPopoverView: View {
     }
 }
 
-// MARK: - Procreate-Style Tactile Vertical Liquid Glass Slider
+// MARK: - Marker Variant Mini Glyph & Interactive Rotatable Chisel Nib Popover
+
+private struct MarkerStyleMiniGlyph: View {
+    let style: MarkerStyle
+    let angleDeg: Double
+    let selected: Bool
+
+    var body: some View {
+        let color: Color = selected ? .white : .primary.opacity(0.85)
+        switch style {
+        case .chisel:
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(color.opacity(0.85))
+                .frame(width: 17, height: 5.5)
+                .rotationEffect(.degrees(-32))
+        case .broadFlat:
+            RoundedRectangle(cornerRadius: 0.8, style: .continuous)
+                .fill(color)
+                .frame(width: 18, height: 2.8)
+                .rotationEffect(.degrees(-32))
+        case .round:
+            Circle()
+                .fill(color.opacity(0.85))
+                .frame(width: 10, height: 10)
+        }
+    }
+}
+
+private struct ChiselAnglePopoverView: View {
+    @ObservedObject var controller: SketchDocumentController
+    private let presets: [Double] = [0, 30, 45, 60, 90, 135]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Chisel Nib Angle")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text(controller.markerTiltAutoRotate ? "Tilt Auto" : "\(Int(controller.markerNibAngleDeg.rounded()))°")
+                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(Color.accentColor)
+            }
+
+            Toggle("Rotate with Metapen Tilt", isOn: Binding(
+                get: { controller.markerTiltAutoRotate },
+                set: { controller.markerTiltAutoRotate = $0 }
+            ))
+            .font(.callout)
+
+            Text(controller.markerTiltAutoRotate
+                 ? "Lean Metapen M2 from any direction to spin the chisel edge & live cursor 360°."
+                 : "Locked to exact angle below — drag the dial or tap a preset.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // Interactive 124×124pt Rotatable Chisel Dial
+            HStack {
+                Spacer()
+                GeometryReader { geo in
+                    let size = min(geo.size.width, geo.size.height)
+                    let center = CGPoint(x: size * 0.5, y: size * 0.5)
+                    let rad = controller.markerNibAngleDeg * .pi / 180.0
+                    let knobDist = size * 0.40
+                    let knobPt = CGPoint(
+                        x: center.x + CGFloat(cos(rad)) * knobDist,
+                        y: center.y + CGFloat(sin(rad)) * knobDist
+                    )
+
+                    ZStack {
+                        Circle()
+                            .fill(Color.primary.opacity(0.05))
+                        Circle()
+                            .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
+
+                        // Angle tick marks every 45°
+                        ForEach([0, 45, 90, 135], id: \.self) { deg in
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.14))
+                                .frame(width: size * 0.86, height: 0.7)
+                                .rotationEffect(.degrees(Double(deg)))
+                        }
+
+                        // Live chisel nib rectangle right inside the dial
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .fill(Color(nsColor: controller.activeColor.nsColor).opacity(max(controller.currentToolOpacity, 0.45)))
+                            .frame(width: 58, height: controller.activeMarkerStyle == .broadFlat ? 9 : 16)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.55), lineWidth: 1.2)
+                            )
+                            .rotationEffect(.degrees(controller.markerNibAngleDeg))
+
+                        // Draggable angle handle
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 14, height: 14)
+                            .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
+                            .shadow(color: .black.opacity(0.25), radius: 2.5, y: 1)
+                            .position(knobPt)
+                    }
+                    .contentShape(Circle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { g in
+                                let dx = Double(g.location.x - center.x)
+                                let dy = Double(g.location.y - center.y)
+                                guard hypot(dx, dy) > 4 else { return }
+                                var deg = atan2(dy, dx) * 180.0 / .pi
+                                deg = deg.truncatingRemainder(dividingBy: 180.0)
+                                if deg < 0 { deg += 180.0 }
+                                controller.markerTiltAutoRotate = false
+                                controller.markerNibAngleDeg = deg
+                            }
+                    )
+                }
+                .frame(width: 124, height: 124)
+                Spacer()
+            }
+
+            // Quick 1-tap angle presets
+            HStack(spacing: 6) {
+                ForEach(presets, id: \.self) { deg in
+                    let active = !controller.markerTiltAutoRotate && abs(controller.markerNibAngleDeg - deg) < 2.0
+                    Button {
+                        controller.markerTiltAutoRotate = false
+                        controller.markerNibAngleDeg = deg
+                    } label: {
+                        Text("\(Int(deg))°")
+                            .font(.caption2.weight(active ? .bold : .medium).monospacedDigit())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(active ? Color.accentColor : Color.primary.opacity(0.08))
+                            )
+                            .foregroundStyle(active ? Color.white : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 248)
+    }
+}
+
+// MARK: - Chunky Finger-Friendly Vertical Liquid Glass Slider (Supports Tap, Drag, AND 1F Pan-Scroll!)
 
 private struct VerticalTouchSlider: View {
     @Binding var value: Double
@@ -489,66 +706,155 @@ private struct VerticalTouchSlider: View {
     var body: some View {
         VStack(spacing: 6) {
             Text(label)
-                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-                .frame(width: 36)
+                .frame(width: 48)
 
             GeometryReader { geo in
                 let h = geo.size.height
                 let w = geo.size.width
-                let knobH: CGFloat = 14
+                let knobH: CGFloat = 18
                 let usableH = max(h - knobH, 1)
                 let fillH = CGFloat(fraction) * usableH + knobH * 0.5
                 let knobY = h - CGFloat(fraction) * usableH - knobH * 0.5
 
                 ZStack(alignment: .bottom) {
                     Capsule()
-                        .fill(Color.primary.opacity(0.11))
-                        .frame(width: 12)
+                        .fill(Color.primary.opacity(0.13))
+                        .frame(width: 24)
 
                     Capsule()
-                        .fill(tint.opacity(0.78))
-                        .frame(width: 12, height: max(12, fillH))
+                        .fill(tint.opacity(0.82))
+                        .frame(width: 24, height: max(20, fillH))
 
                     Capsule()
                         .fill(Color.white)
-                        .frame(width: 24, height: knobH)
+                        .frame(width: 38, height: knobH)
                         .overlay(
                             Capsule()
-                                .strokeBorder(Color.black.opacity(0.16), lineWidth: 0.75)
+                                .strokeBorder(Color.black.opacity(0.18), lineWidth: 0.85)
                         )
-                        .shadow(color: .black.opacity(0.22), radius: isDragging ? 5 : 2.5, y: 1.5)
+                        .shadow(color: .black.opacity(0.24), radius: isDragging ? 6 : 3, y: 1.5)
                         .position(x: w * 0.5, y: knobY)
+
+                    // Native AppKit overlay catching BOTH direct touch/pen drag AND IiyamaTouch 1F pan-scroll!
+                    SliderTouchOverlayRepresentable(
+                        trackHeight: h,
+                        knobHeight: knobH,
+                        onSetNormalized: { norm in
+                            let clamped = min(max(norm, 0.0), 1.0)
+                            value = range.lowerBound + clamped * (range.upperBound - range.lowerBound)
+                        },
+                        onDeltaNormalized: { dNorm in
+                            let span = max(range.upperBound - range.lowerBound, 0.0001)
+                            let next = value + dNorm * span
+                            value = min(max(next, range.lowerBound), range.upperBound)
+                        },
+                        onActiveChanged: { active in
+                            if isDragging != active {
+                                isDragging = active
+                                onDraggingChanged(active)
+                            }
+                        }
+                    )
                 }
                 .frame(width: w, height: h)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { gesture in
-                            if !isDragging {
-                                isDragging = true
-                                onDraggingChanged(true)
-                            }
-                            let clampedY = min(max(gesture.location.y, knobH * 0.5), h - knobH * 0.5)
-                            let norm = 1.0 - Double((clampedY - knobH * 0.5) / usableH)
-                            let mapped = range.lowerBound + min(max(norm, 0.0), 1.0) * (range.upperBound - range.lowerBound)
-                            value = mapped
-                        }
-                        .onEnded { _ in
-                            isDragging = false
-                            onDraggingChanged(false)
-                        }
-                )
             }
-            .frame(width: 34, height: trackHeight)
+            .frame(width: 56, height: trackHeight)
 
             Image(systemName: iconName)
-                .font(.system(size: 8.5))
+                .font(.system(size: 9.5))
                 .foregroundStyle(.secondary)
         }
-        .padding(.vertical, 9)
-        .frame(width: 44)
+        .padding(.vertical, 10)
+        .frame(width: 56)
         .liquidGlassCapsule()
+    }
+}
+
+/// Captures first-mouse taps, direct pen/finger drags, AND 1-finger pan scrollWheel events over a vertical slider
+/// so adjusting width/opacity with a finger works reliably whether IiyamaTouch is in 1F Pan or 1F Draw mode.
+private struct SliderTouchOverlayRepresentable: NSViewRepresentable {
+    let trackHeight: CGFloat
+    let knobHeight: CGFloat
+    let onSetNormalized: (Double) -> Void
+    let onDeltaNormalized: (Double) -> Void
+    let onActiveChanged: (Bool) -> Void
+
+    func makeNSView(context: Context) -> SliderTouchOverlayNSView {
+        let v = SliderTouchOverlayNSView()
+        updateNSView(v, context: context)
+        return v
+    }
+
+    func updateNSView(_ nsView: SliderTouchOverlayNSView, context: Context) {
+        nsView.trackHeight = trackHeight
+        nsView.knobHeight = knobHeight
+        nsView.onSetNormalized = onSetNormalized
+        nsView.onDeltaNormalized = onDeltaNormalized
+        nsView.onActiveChanged = onActiveChanged
+    }
+
+    final class SliderTouchOverlayNSView: NSView {
+        override var isFlipped: Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { false }
+
+        var trackHeight: CGFloat = 152
+        var knobHeight: CGFloat = 18
+        var onSetNormalized: ((Double) -> Void)?
+        var onDeltaNormalized: ((Double) -> Void)?
+        var onActiveChanged: ((Bool) -> Void)?
+
+        private var scrollEndWorkItem: DispatchWorkItem?
+
+        private func normalizedFromLocation(_ event: NSEvent) -> Double {
+            let pt = convert(event.locationInWindow, from: nil)
+            let h = max(bounds.height, trackHeight, 1)
+            let halfK = knobHeight * 0.5
+            let usable = max(h - knobHeight, 1)
+            let clampedY = min(max(pt.y, halfK), h - halfK)
+            return 1.0 - Double((clampedY - halfK) / usable)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            scrollEndWorkItem?.cancel()
+            onActiveChanged?(true)
+            onSetNormalized?(normalizedFromLocation(event))
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            onSetNormalized?(normalizedFromLocation(event))
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            onActiveChanged?(false)
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            // Ignore post-lift inertial flick so the slider stops dead where your finger lifts!
+            guard event.momentumPhase.isEmpty else { return }
+            let rawDY = Double(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 1.0 : 12.0)
+            guard abs(rawDY) > 0.05 else { return }
+
+            // Swiping finger UP on iiyama touch (natural pan) produces negative scrollingDeltaY -> increase slider value 1:1
+            let usable = max(Double(bounds.height - knobHeight), 60.0)
+            let deltaNorm = (-rawDY) / usable
+
+            onActiveChanged?(true)
+            onDeltaNormalized?(deltaNorm)
+
+            scrollEndWorkItem?.cancel()
+            if event.phase == .ended || event.phase == .cancelled {
+                onActiveChanged?(false)
+            } else {
+                let item = DispatchWorkItem { [weak self] in
+                    self?.onActiveChanged?(false)
+                }
+                scrollEndWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+            }
+        }
     }
 }
